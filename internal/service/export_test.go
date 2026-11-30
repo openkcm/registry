@@ -110,7 +110,7 @@ func (o *Orbital) InvokeResolveTasksForTest(ctx context.Context, job orbital.Job
 // Use this to unit-test label injection logic without a live database.
 func BuildJobWithTraceForTest(ctx context.Context, data []byte, externalID, jobType string) orbital.Job {
 	job := orbital.NewJob(jobType, data).WithExternalID(externalID)
-	if tp, ts := InjectTraceContext(ctx); tp != "" {
+	if tp, ts := orbital.ExtractTraceContext(ctx); tp != "" {
 		job = job.WithLabels(orbital.Labels{"traceparent": tp, "tracestate": ts})
 	}
 	return job

@@ -142,7 +142,7 @@ func (o *Orbital) PrepareJob(ctx context.Context, data []byte, externalID, jobTy
 	ctx = slogctx.With(ctx, slog.String("job type", jobType), slog.String("external ID", externalID))
 
 	job := orbital.NewJob(jobType, data).WithExternalID(externalID)
-	if tp, ts := InjectTraceContext(ctx); tp != "" {
+	if tp, ts := orbital.ExtractTraceContext(ctx); tp != "" {
 		job = job.WithLabels(orbital.Labels{
 			"traceparent": tp,
 			"tracestate":  ts,
@@ -273,7 +273,7 @@ func (o *Orbital) resolveTasks() orbital.TaskResolveFunc {
 	return func(ctx context.Context, job orbital.Job, cursor orbital.TaskResolverCursor) (orbital.TaskResolverResult, error) {
 		slogctx.Debug(ctx, "resolving tasks for job", "id", job.ID.String(), "type", job.Type, "externalID", job.ExternalID)
 
-		ctx, span := StartLinkedSpan(ctx, "registry.job."+job.Type,
+		ctx, span := orbital.StartLinkedSpan(ctx, "registry.job."+job.Type,
 			job.Labels["traceparent"], job.Labels["tracestate"])
 		defer span.End()
 
