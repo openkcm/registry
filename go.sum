@@ -157,8 +157,8 @@ github.com/openkcm/api-sdk v0.23.0 h1:z87dKPX1rla2YBJWLMV7BtWWSVAxht9qMthS2U1hAr
 github.com/openkcm/api-sdk v0.23.0/go.mod h1:UOhfPV42lG0pWwu/uJQz4mGYi8a+EoGHf+RJSc7GhLU=
 github.com/openkcm/common-sdk v1.23.0 h1:gG7IQGRaP/JZWp7oLNSAlLApLsB51pk5wNkyP0Y/XWg=
 github.com/openkcm/common-sdk v1.23.0/go.mod h1:7eN9EA0bz0eXysPj+OtPQNJyB1xkQ0nR8rX3Ih/AAWo=
-github.com/openkcm/orbital v0.7.1-0.20261130091256-f942aaf72df4 h1:SB+nOZqLw66maFE0CW73/YMrdwxKhyo6sZri32aGZpo=
-github.com/openkcm/orbital v0.7.1-0.20261130091256-f942aaf72df4/go.mod h1:NyvgFAA9sDcq6qETyVVeWhXpPhmK7ZP8tSljHF5kOnA=
+github.com/openkcm/orbital v0.8.0 h1:HblQgkcl/vAadDazotpVw4Ok9xjPdAdSigsZ6w1tHE8=
+github.com/openkcm/orbital v0.8.0/go.mod h1:NyvgFAA9sDcq6qETyVVeWhXpPhmK7ZP8tSljHF5kOnA=
 github.com/pandatix/go-abnf v0.5.3 h1:LA9AaxAqwzdxfDe7+HIGUB6tzx2N6wYVEAChmfsoPgo=
 github.com/pandatix/go-abnf v0.5.3/go.mod h1:AE0KD3/VNoCjGzc1gqetRKshbI4SYErXQ/8kPenR5mc=
 github.com/pborman/getopt v0.0.0-20170112200414-7148bc3a4c30/go.mod h1:85jBQOZwpVEaDAr341tbn15RS4fCAsIst0qp7i8ex1o=
