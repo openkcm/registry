@@ -2,9 +2,9 @@ name: Helm
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
     paths:
-      - 'charts/**'
+      - "charts/**"
 
 permissions:
   packages: write
@@ -15,4 +15,3 @@ env:
 jobs:
   release:
     uses: openkcm/build/.github/workflows/chart-release.svc.yaml@main
-    secrets: inherit
