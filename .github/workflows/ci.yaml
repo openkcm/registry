@@ -7,11 +7,11 @@ on:
     branches:
       - main
     paths-ignore:
-      - 'charts/**'
-      - 'docs/**'
-      - 'LICENSES/**'
-      - '.releases/**'
-      - '.github/**'
+      - "charts/**"
+      - "docs/**"
+      - "LICENSES/**"
+      - ".releases/**"
+      - ".github/**"
   pull_request:
 
 permissions:
@@ -21,7 +21,9 @@ permissions:
 jobs:
   check:
     uses: openkcm/build/.github/workflows/ci.svc.yaml@main
-    secrets: inherit
+    secrets:
+      APP_PUSH_TAG_ID: ${{ secrets.APP_PUSH_TAG_ID }}
+      APP_PUSH_TAG_PRIVATE_KEY: ${{ secrets.APP_PUSH_TAG_PRIVATE_KEY }}
     with:
       run_task_tests: false
       run_makefile_tests: true

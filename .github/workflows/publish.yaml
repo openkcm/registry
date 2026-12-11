@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version tag to publish'
+        description: "Version tag to publish"
         required: false
 
 permissions:
@@ -20,4 +20,9 @@ env:
 jobs:
   released:
     uses: openkcm/build/.github/workflows/publish.svc.yaml@main
-    secrets: inherit
+    secrets:
+      APP_PUSH_TAG_ID: ${{ secrets.APP_PUSH_TAG_ID }}
+      APP_PUSH_TAG_PRIVATE_KEY: ${{ secrets.APP_PUSH_TAG_PRIVATE_KEY }}
+      OCM_PRIVATE_KEY: ${{ secrets.OCM_PRIVATE_KEY }}
+      COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+      COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
