@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"time"
 
 	"github.com/openkcm/common-sdk/pkg/commoncfg"
 	"github.com/openkcm/orbital"
@@ -113,4 +114,14 @@ func (NoopRepo) PatchAll(_ context.Context, _ repository.Resource, _ any, _ repo
 }
 func (NoopRepo) Transaction(_ context.Context, fn repository.TransactionFunc) error {
 	return fn(context.Background(), NoopRepo{})
+}
+
+// SetCountFuncForTest overrides the database counting function on ConnectionsPublisher for deterministic tests.
+func SetCountFuncForTest(p *ConnectionsPublisher, fn func(ctx context.Context, asOf time.Time) ([]TenantConnectionCount, error)) {
+	p.count = fn
+}
+
+// TickForTest executes a single scheduler tick on ConnectionsPublisher.
+func TickForTest(p *ConnectionsPublisher, ctx context.Context) {
+	p.tick(ctx)
 }

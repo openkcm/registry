@@ -19,7 +19,7 @@ const (
 type System struct {
 	ID         uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey"`
 	ExternalID string    `gorm:"column:external_id;uniqueIndex:ext_type" validationID:"System.ExternalID"`
-	TenantID   *string   `gorm:"column:tenant_id"` // related tenant id; optional
+	TenantID   *string   `gorm:"column:tenant_id;index"` // related tenant id; optional
 	Type       string    `gorm:"column:type;uniqueIndex:ext_type" validationID:"System.Type"`
 	UpdatedAt  time.Time `gorm:"column:updated_at;autoUpdateTime"`
 	CreatedAt  time.Time `gorm:"column:created_at;autoCreateTime"`

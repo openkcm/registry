@@ -391,3 +391,159 @@ func deepCopyTarget(t config.Target) config.Target {
 		},
 	}
 }
+
+func TestValidateConnectionsMetering(t *testing.T) {
+	validOrbital := config.Orbital{
+		ConfirmJobAfter:        10 * time.Second,
+		TaskLimitNum:           10,
+		MaxPendingReconciles:   5,
+		BackoffBaseIntervalSec: 1,
+		BackoffMaxIntervalSec:  10,
+	}
+
+	validMetering := func() config.ConnectionsMetering {
+		return config.ConnectionsMetering{
+			Enabled:          true,
+			Landscape:        "prod",
+			DailyTime:        "01:00",
+			ReportingRegions: []string{"EU", "US"},
+			Policy: config.ConnectionsPolicyCfg{
+				Statuses:              []string{"STATUS_ACTIVE", "STATUS_BLOCKED"},
+				Roles:                 []string{"ROLE_LIVE"},
+				OwnerTypes:            []string{"ownerType1"},
+				TerminatedGraceWindow: 168 * time.Hour,
+			},
+			QueryTimeout:            30 * time.Second,
+			DeliveryTimeout:         30 * time.Second,
+			RetryInterval:           time.Minute,
+			BuildClaimTTL:           5 * time.Minute,
+			MaxDatapointsPerRequest: 500,
+			AcknowledgedRetention:   2160 * time.Hour,
+		}
+	}
+
+	t.Run("disabled config skips validation", func(t *testing.T) {
+		c := config.Config{Orbital: validOrbital}
+		assert.NoError(t, c.Validate())
+	})
+
+	t.Run("valid enabled config passes", func(t *testing.T) {
+		c := config.Config{
+			Orbital:             validOrbital,
+			ConnectionsMetering: validMetering(),
+		}
+		assert.NoError(t, c.Validate())
+	})
+
+	t.Run("WithDefaults populates zero optional fields", func(t *testing.T) {
+		raw := config.ConnectionsMetering{Enabled: true}
+		m := raw.WithDefaults()
+		assert.Equal(t, config.DefaultConnectionsTerminatedGraceWindow, m.Policy.TerminatedGraceWindow)
+		assert.Equal(t, config.DefaultConnectionsQueryTimeout, m.QueryTimeout)
+		assert.Equal(t, config.DefaultConnectionsDeliveryTimeout, m.DeliveryTimeout)
+		assert.Equal(t, config.DefaultConnectionsRetryInterval, m.RetryInterval)
+		assert.Equal(t, config.DefaultConnectionsBuildClaimTTL, m.BuildClaimTTL)
+		assert.Equal(t, config.DefaultConnectionsMaxDatapointsPerReq, m.MaxDatapointsPerRequest)
+		assert.Equal(t, config.DefaultConnectionsAcknowledgedRetention, m.AcknowledgedRetention)
+	})
+
+	tests := []struct {
+		name   string
+		patch  func(m *config.ConnectionsMetering)
+		expErr error
+	}{
+		{
+			name:   "empty landscape",
+			patch:  func(m *config.ConnectionsMetering) { m.Landscape = "" },
+			expErr: config.ErrEmptyConnectionsLandscape,
+		},
+		{
+			name:   "colon in landscape",
+			patch:  func(m *config.ConnectionsMetering) { m.Landscape = "prod:1" },
+			expErr: config.ErrInvalidConnectionsLandscape,
+		},
+		{
+			name:   "invalid daily time",
+			patch:  func(m *config.ConnectionsMetering) { m.DailyTime = "25:00" },
+			expErr: config.ErrInvalidConnectionsDailyTime,
+		},
+		{
+			name:   "short daily time",
+			patch:  func(m *config.ConnectionsMetering) { m.DailyTime = "1:00" },
+			expErr: config.ErrInvalidConnectionsDailyTime,
+		},
+		{
+			name:   "empty reporting regions",
+			patch:  func(m *config.ConnectionsMetering) { m.ReportingRegions = nil },
+			expErr: config.ErrEmptyConnectionsRegions,
+		},
+		{
+			name:   "duplicate reporting regions",
+			patch:  func(m *config.ConnectionsMetering) { m.ReportingRegions = []string{"EU", "EU"} },
+			expErr: config.ErrInvalidConnectionsRegion,
+		},
+		{
+			name:   "empty statuses",
+			patch:  func(m *config.ConnectionsMetering) { m.Policy.Statuses = nil },
+			expErr: config.ErrEmptyConnectionsStatuses,
+		},
+		{
+			name:   "unprefixed status rejected",
+			patch:  func(m *config.ConnectionsMetering) { m.Policy.Statuses = []string{"ACTIVE"} },
+			expErr: config.ErrInvalidConnectionsStatus,
+		},
+		{
+			name:   "unspecified status rejected",
+			patch:  func(m *config.ConnectionsMetering) { m.Policy.Statuses = []string{"STATUS_UNSPECIFIED"} },
+			expErr: config.ErrInvalidConnectionsStatus,
+		},
+		{
+			name:   "empty roles",
+			patch:  func(m *config.ConnectionsMetering) { m.Policy.Roles = nil },
+			expErr: config.ErrEmptyConnectionsRoles,
+		},
+		{
+			name:   "unspecified role rejected",
+			patch:  func(m *config.ConnectionsMetering) { m.Policy.Roles = []string{"ROLE_UNSPECIFIED"} },
+			expErr: config.ErrInvalidConnectionsRole,
+		},
+		{
+			name:   "empty owner types",
+			patch:  func(m *config.ConnectionsMetering) { m.Policy.OwnerTypes = nil },
+			expErr: config.ErrEmptyConnectionsOwnerTypes,
+		},
+		{
+			name:   "blank owner type",
+			patch:  func(m *config.ConnectionsMetering) { m.Policy.OwnerTypes = []string{" "} },
+			expErr: config.ErrInvalidConnectionsOwnerType,
+		},
+		{
+			name:   "negative grace window",
+			patch:  func(m *config.ConnectionsMetering) { m.Policy.TerminatedGraceWindow = -time.Second },
+			expErr: config.ErrInvalidConnectionsDuration,
+		},
+		{
+			name:   "negative retry interval",
+			patch:  func(m *config.ConnectionsMetering) { m.RetryInterval = -time.Second },
+			expErr: config.ErrInvalidConnectionsDuration,
+		},
+		{
+			name:   "negative max datapoints",
+			patch:  func(m *config.ConnectionsMetering) { m.MaxDatapointsPerRequest = -1 },
+			expErr: config.ErrInvalidConnectionsMaxDatapoints,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := validMetering()
+			tc.patch(&m)
+			c := config.Config{
+				Orbital:             validOrbital,
+				ConnectionsMetering: m,
+			}
+			err := c.Validate()
+			assert.ErrorIs(t, err, tc.expErr)
+		})
+	}
+}
