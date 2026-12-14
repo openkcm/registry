@@ -225,4 +225,107 @@ func TestDecodeSnapshotFragmentsValidationAndFiltering(t *testing.T) {
 		_, err = connections.DecodeSnapshotFragments(md)
 		assert.Error(t, err)
 	})
+
+	t.Run("EncodeSnapshotFragment, EncodeSnapshot, and EncodeSnapshotChunks reject invalid inputs", func(t *testing.T) {
+		manifest := snap.Manifest
+
+		// Empty fragment (no rows, no manifest).
+		_, err := connections.EncodeSnapshotFragment(connections.SnapshotFragment{SnapshotHeader: snap.SnapshotHeader})
+		assert.ErrorIs(t, err, connections.ErrInvalidFragment)
+
+		// Invalid header.
+		_, err = connections.EncodeSnapshotFragment(connections.SnapshotFragment{Manifest: &manifest})
+		assert.Error(t, err)
+
+		// Invalid manifest (negative ExpectedRows).
+		badManifest := manifest
+		badManifest.ExpectedRows = -1
+		_, err = connections.EncodeSnapshotFragment(connections.SnapshotFragment{
+			SnapshotHeader: snap.SnapshotHeader,
+			Manifest:       &badManifest,
+		})
+		assert.ErrorIs(t, err, connections.ErrInvalidManifest)
+
+		// Undeclared region when manifest is present.
+		_, err = connections.EncodeSnapshotFragment(connections.SnapshotFragment{
+			SnapshotHeader: snap.SnapshotHeader,
+			Rows:           []connections.Row{{GlobalTenantID: "kms-1", ReportingRegion: "AP", Connections: 1}},
+			Manifest:       &manifest,
+		})
+		assert.ErrorIs(t, err, connections.ErrRegionNotDeclared)
+
+		// Duplicate tenant in fragment.
+		_, err = connections.EncodeSnapshotFragment(connections.SnapshotFragment{
+			SnapshotHeader: snap.SnapshotHeader,
+			Rows:           []connections.Row{snap.Rows[0], snap.Rows[0]},
+		})
+		assert.ErrorIs(t, err, connections.ErrDuplicateTenant)
+
+		// Invalid snapshot rejected by EncodeSnapshot and EncodeSnapshotChunks.
+		badSnap := snap
+		badSnap.Landscape = ""
+		_, err = connections.EncodeSnapshot(badSnap)
+		assert.Error(t, err)
+		_, err = connections.EncodeSnapshotChunks(badSnap, 10)
+		assert.Error(t, err)
+	})
+
+	t.Run("DecodeSnapshotFragments rejects non-gauge manifest, conflicting manifests, bad observed_at, non-string region element, missing attrs, and undeclared region", func(t *testing.T) {
+		// Non-gauge completion metric.
+		mdNonGauge := pmetric.NewMetrics()
+		m := mdNonGauge.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName(connections.MetricSnapshotComplete)
+		m.SetEmptySum().DataPoints().AppendEmpty().SetIntValue(1)
+		_, err := connections.DecodeSnapshotFragments(mdNonGauge)
+		assert.ErrorIs(t, err, connections.ErrInvalidMetricData)
+
+		// Conflicting manifest datapoints in same batch.
+		mdConflictManifest, err := connections.EncodeSnapshot(snap)
+		require.NoError(t, err)
+		ms := mdConflictManifest.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics()
+		for i := range ms.Len() {
+			if ms.At(i).Name() == connections.MetricSnapshotComplete {
+				dps := ms.At(i).Gauge().DataPoints()
+				dup := dps.AppendEmpty()
+				dps.At(0).CopyTo(dup)
+				dup.SetIntValue(999)
+			}
+		}
+		_, err = connections.DecodeSnapshotFragments(mdConflictManifest)
+		assert.ErrorIs(t, err, connections.ErrConflictingFragment)
+
+		// Non-string element inside reporting_regions slice.
+		mdBadRegionElem, err := connections.EncodeSnapshot(snap)
+		require.NoError(t, err)
+		ms = mdBadRegionElem.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics()
+		for i := range ms.Len() {
+			if ms.At(i).Name() == connections.MetricSnapshotComplete {
+				sl := ms.At(i).Gauge().DataPoints().At(0).Attributes().PutEmptySlice(connections.AttributeReportingRegions)
+				sl.AppendEmpty().SetInt(123)
+			}
+		}
+		_, err = connections.DecodeSnapshotFragments(mdBadRegionElem)
+		assert.ErrorIs(t, err, connections.ErrInvalidMetricData)
+
+		// Invalid observed_at timestamp string.
+		mdBadTime, err := connections.EncodeSnapshot(snap)
+		require.NoError(t, err)
+		mdBadTime.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).Attributes().PutStr(connections.AttributeObservedAt, "not-rfc3339")
+		_, err = connections.DecodeSnapshotFragments(mdBadTime)
+		assert.ErrorIs(t, err, connections.ErrInvalidObservedAt)
+
+		// Missing required header attribute.
+		mdMissingAttr, err := connections.EncodeSnapshot(snap)
+		require.NoError(t, err)
+		mdMissingAttr.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).Attributes().Remove(connections.AttributeLandscape)
+		_, err = connections.DecodeSnapshotFragments(mdMissingAttr)
+		assert.ErrorIs(t, err, connections.ErrInvalidMetricData)
+
+		// Row with reporting_region outside manifest reporting_regions in the same batch.
+		mdUndeclaredRegion, err := connections.EncodeSnapshot(snap)
+		require.NoError(t, err)
+		mdUndeclaredRegion.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).Attributes().PutStr(connections.AttributeReportingRegion, "AP")
+		_, err = connections.DecodeSnapshotFragments(mdUndeclaredRegion)
+		assert.ErrorIs(t, err, connections.ErrRegionNotDeclared)
+	})
 }

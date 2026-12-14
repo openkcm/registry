@@ -27,6 +27,7 @@ const (
 	connectionsReportDateLayout = "2006-01-02"
 	resumePendingBatchLimit     = 10
 	claimReleaseTimeout         = 2 * time.Second
+	coldStartSkipSnapshotID     = "cold-start-skip"
 
 	connectionsPublicationSelectColumns = `id, landscape, report_date, state, snapshot_id, observed_at, snapshot_json, claim_token, claim_expires_at, acknowledged_at, created_at, updated_at`
 
@@ -314,10 +315,12 @@ func NewConnectionsPublisher(
 	}, nil
 }
 
-// Run executes the publisher loop until ctx is canceled. On startup it immediately
-// resumes any PENDING publications and publishes today's snapshot if past DailyTime.
+// Run executes the publisher loop until ctx is canceled. On startup it performs a
+// one-time cold-start deferral check, resumes any PENDING publications, and publishes
+// today's snapshot if past DailyTime.
 func (p *ConnectionsPublisher) Run(ctx context.Context) error {
-	p.tick(ctx)
+	coldStartChecked := false
+	p.runTick(ctx, &coldStartChecked)
 
 	for {
 		wait := p.nextWakeDelay(p.now().UTC())
@@ -327,7 +330,7 @@ func (p *ConnectionsPublisher) Run(ctx context.Context) error {
 			timer.Stop()
 			return nil
 		case <-timer.C:
-			p.tick(ctx)
+			p.runTick(ctx, &coldStartChecked)
 		}
 	}
 }
@@ -473,6 +476,97 @@ func (p *ConnectionsPublisher) nextWakeDelay(nowUTC time.Time) time.Duration {
 		return untilDaily
 	}
 	return p.cfg.RetryInterval
+}
+
+func (p *ConnectionsPublisher) runTick(ctx context.Context, coldStartChecked *bool) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	if !*coldStartChecked {
+		checked, deferred := p.checkColdStart(ctx)
+		if !checked {
+			return
+		}
+		*coldStartChecked = true
+		if deferred {
+			return
+		}
+	}
+
+	p.tick(ctx)
+}
+
+func (p *ConnectionsPublisher) checkColdStart(ctx context.Context) (bool, bool) {
+	queryCtx, cancel := context.WithTimeout(ctx, p.cfg.QueryTimeout)
+	defer cancel()
+
+	var exists bool
+	err := p.db.WithContext(queryCtx).
+		Raw(
+			`SELECT EXISTS (
+			   SELECT 1
+			   FROM connections_publications
+			   WHERE landscape = ?
+			 )`,
+			p.cfg.Landscape,
+		).
+		Scan(&exists).Error
+	if err != nil {
+		slogctx.Error(ctx, "failed cold-start publication history check; deferring scheduled publish until DB recovers",
+			"landscape", p.cfg.Landscape,
+			"stage", "cold_start",
+			"error", err,
+		)
+		return false, false
+	}
+
+	nowUTC := p.now().UTC()
+	todayScheduled := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), p.dailyHour, p.dailyMinute, 0, 0, time.UTC)
+	if exists || nowUTC.Before(todayScheduled) {
+		return true, false
+	}
+
+	today := nowUTC.Format(connectionsReportDateLayout)
+	res := p.db.WithContext(queryCtx).Exec(
+		`INSERT INTO connections_publications
+		   (landscape, report_date, state, snapshot_id, acknowledged_at, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT (landscape, report_date) DO NOTHING`,
+		p.cfg.Landscape,
+		today,
+		model.PublicationStateAcknowledged,
+		coldStartSkipSnapshotID,
+		nowUTC,
+		nowUTC,
+		nowUTC,
+	)
+	if res.Error != nil {
+		slogctx.Error(ctx, "failed to record cold-start skip marker; deferring scheduled publish until DB recovers",
+			"landscape", p.cfg.Landscape,
+			"report_date", today,
+			"stage", "cold_start",
+			"error", res.Error,
+		)
+		return false, false
+	}
+
+	if res.RowsAffected == 0 {
+		slogctx.Info(ctx, "cold-start skip skipped; publication row already exists",
+			"landscape", p.cfg.Landscape,
+			"report_date", today,
+			"stage", "cold_start",
+		)
+		return true, false
+	}
+
+	slogctx.Info(ctx, "cold start after dailyTime with no prior publications; deferring first snapshot to next UTC day",
+		"landscape", p.cfg.Landscape,
+		"report_date", today,
+		"daily_time", p.cfg.DailyTime,
+		"snapshot_id", coldStartSkipSnapshotID,
+	)
+	return true, true
 }
 
 func (p *ConnectionsPublisher) tick(ctx context.Context) {

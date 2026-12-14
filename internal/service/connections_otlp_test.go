@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,8 +22,10 @@ import (
 	"github.com/openkcm/common-sdk/pkg/commoncfg"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
@@ -390,6 +393,245 @@ func TestOTLPSnapshotSenderHTTP(t *testing.T) {
 		require.NoError(t, err)
 		err = sender.Send(t.Context(), chunks)
 		assert.ErrorIs(t, err, service.ErrOTLPHTTPStatus)
+	})
+
+	t.Run("HTTP empty 200 response body succeeds and custom URL path without leading slash is normalized", func(t *testing.T) {
+		var gotPath string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(ts.Close)
+
+		sender, err := service.NewOTLPSnapshotSender(appCfg, commoncfg.Metric{
+			Enabled:  true,
+			Protocol: commoncfg.HTTPProtocol,
+			Host:     commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: ts.URL + "/"},
+			URL:      "custom/v1/metrics",
+			SecretRef: commoncfg.SecretRef{
+				Type: commoncfg.InsecureSecretType,
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sender.Close() })
+
+		chunks, err := connections.EncodeSnapshotChunks(buildTestSnapshotForOTLP(t), 10)
+		require.NoError(t, err)
+		require.NoError(t, sender.Send(t.Context(), chunks))
+		assert.Equal(t, "/custom/v1/metrics", gotPath)
+	})
+
+	t.Run("HTTP malformed protobuf response fails", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("not-valid-protobuf-\xff\xff\xff"))
+		}))
+		t.Cleanup(ts.Close)
+
+		sender, err := service.NewOTLPSnapshotSender(appCfg, commoncfg.Metric{
+			Enabled:  true,
+			Protocol: commoncfg.HTTPProtocol,
+			Host:     commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: ts.Listener.Addr().String()},
+			SecretRef: commoncfg.SecretRef{
+				Type: commoncfg.InsecureSecretType,
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sender.Close() })
+
+		chunks, err := connections.EncodeSnapshotChunks(buildTestSnapshotForOTLP(t), 10)
+		require.NoError(t, err)
+		assert.Error(t, sender.Send(t.Context(), chunks))
+	})
+
+	t.Run("HTTP large error body is truncated cleanly", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(strings.Repeat("x", 6000)))
+		}))
+		t.Cleanup(ts.Close)
+
+		sender, err := service.NewOTLPSnapshotSender(appCfg, commoncfg.Metric{
+			Enabled:  true,
+			Protocol: commoncfg.HTTPProtocol,
+			Host:     commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: ts.Listener.Addr().String()},
+			SecretRef: commoncfg.SecretRef{
+				Type: commoncfg.InsecureSecretType,
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sender.Close() })
+
+		chunks, err := connections.EncodeSnapshotChunks(buildTestSnapshotForOTLP(t), 10)
+		require.NoError(t, err)
+		err = sender.Send(t.Context(), chunks)
+		assert.ErrorIs(t, err, service.ErrOTLPHTTPStatus)
+	})
+
+	t.Run("HTTP mTLS export succeeds", func(t *testing.T) {
+		caPEM, serverCert, clientCertPEM, clientKeyPEM := generateTestMTLSBundle(t)
+
+		caPool := x509.NewCertPool()
+		require.True(t, caPool.AppendCertsFromPEM(caPEM))
+
+		ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		ts.TLS = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{serverCert},
+			ClientCAs:    caPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+		}
+		ts.StartTLS()
+		t.Cleanup(ts.Close)
+
+		sender, err := service.NewOTLPSnapshotSender(appCfg, commoncfg.Metric{
+			Enabled:  true,
+			Protocol: commoncfg.HTTPProtocol,
+			Host:     commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: ts.Listener.Addr().String()},
+			SecretRef: commoncfg.SecretRef{
+				Type: commoncfg.MTLSSecretType,
+				MTLS: commoncfg.MTLS{
+					Cert:     commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: string(clientCertPEM)},
+					CertKey:  commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: string(clientKeyPEM)},
+					ServerCA: &commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: string(caPEM)},
+				},
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sender.Close() })
+
+		chunks, err := connections.EncodeSnapshotChunks(buildTestSnapshotForOTLP(t), 10)
+		require.NoError(t, err)
+		require.NoError(t, sender.Send(t.Context(), chunks))
+	})
+}
+
+func TestOTLPSnapshotSenderConfigValidationAndAuth(t *testing.T) {
+	appCfg := commoncfg.Application{Name: "registry", Environment: "test"}
+
+	t.Run("rejects empty host and bad source ref", func(t *testing.T) {
+		_, err := service.NewOTLPSnapshotSender(appCfg, commoncfg.Metric{
+			Protocol: commoncfg.GRPCProtocol,
+			Host:     commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: "   "},
+		})
+		assert.ErrorIs(t, err, service.ErrEmptyOTLPEndpoint)
+
+		_, err = service.NewOTLPSnapshotSender(appCfg, commoncfg.Metric{
+			Protocol: commoncfg.GRPCProtocol,
+			Host:     commoncfg.SourceRef{Source: commoncfg.FileSourceValue, File: commoncfg.CredentialFile{Path: "/nonexistent/otlp-host"}},
+		})
+		assert.Error(t, err)
+	})
+
+	t.Run("rejects unsupported protocol", func(t *testing.T) {
+		_, err := service.NewOTLPSnapshotSender(appCfg, commoncfg.Metric{
+			Protocol: "ftp",
+			Host:     commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: "127.0.0.1:4317"},
+		})
+		assert.ErrorIs(t, err, service.ErrUnsupportedOTLPProtocol)
+	})
+
+	t.Run("rejects unsupported secret types for gRPC and HTTP", func(t *testing.T) {
+		for _, proto := range []commoncfg.Protocol{commoncfg.GRPCProtocol, commoncfg.HTTPProtocol} {
+			for _, st := range []commoncfg.SecretType{commoncfg.BasicSecretType, commoncfg.OAuth2SecretType, "unknown"} {
+				_, err := service.NewOTLPSnapshotSender(appCfg, commoncfg.Metric{
+					Protocol:  proto,
+					Host:      commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: "127.0.0.1:4317"},
+					SecretRef: commoncfg.SecretRef{Type: st},
+				})
+				assert.ErrorIs(t, err, service.ErrUnsupportedOTLPSecretType)
+			}
+		}
+	})
+
+	t.Run("constructs API-token senders and rejects missing API token or bad mTLS", func(t *testing.T) {
+		for _, proto := range []commoncfg.Protocol{commoncfg.GRPCProtocol, commoncfg.HTTPProtocol} {
+			s, err := service.NewOTLPSnapshotSender(appCfg, commoncfg.Metric{
+				Protocol: proto,
+				Host:     commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: "127.0.0.1:4317"},
+				SecretRef: commoncfg.SecretRef{
+					Type:     commoncfg.ApiTokenSecretType,
+					APIToken: commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: "secret-tok"},
+				},
+			})
+			require.NoError(t, err)
+			require.NoError(t, s.Close())
+
+			_, err = service.NewOTLPSnapshotSender(appCfg, commoncfg.Metric{
+				Protocol: proto,
+				Host:     commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: "127.0.0.1:4317"},
+				SecretRef: commoncfg.SecretRef{
+					Type:     commoncfg.ApiTokenSecretType,
+					APIToken: commoncfg.SourceRef{Source: commoncfg.FileSourceValue, File: commoncfg.CredentialFile{Path: "/nonexistent/token"}},
+				},
+			})
+			assert.Error(t, err)
+
+			_, err = service.NewOTLPSnapshotSender(appCfg, commoncfg.Metric{
+				Protocol: proto,
+				Host:     commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: "127.0.0.1:4317"},
+				SecretRef: commoncfg.SecretRef{
+					Type: commoncfg.MTLSSecretType,
+					MTLS: commoncfg.MTLS{
+						Cert:    commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: "bad-pem"},
+						CertKey: commoncfg.SourceRef{Source: commoncfg.EmbeddedSourceValue, Value: "bad-key"},
+					},
+				},
+			})
+			assert.Error(t, err)
+		}
+	})
+
+	t.Run("PutOTELAttr handles all attribute types", func(t *testing.T) {
+		dst := pcommon.NewMap()
+		service.PutOTELAttrForTest(dst, attribute.String("s", "hello"))
+		service.PutOTELAttrForTest(dst, attribute.Bool("b", true))
+		service.PutOTELAttrForTest(dst, attribute.Int64("i", 42))
+		service.PutOTELAttrForTest(dst, attribute.Float64("f", 3.5))
+		service.PutOTELAttrForTest(dst, attribute.StringSlice("ss", []string{"a", "b"}))
+		service.PutOTELAttrForTest(dst, attribute.Int64Slice("is", []int64{1, 2}))
+		service.PutOTELAttrForTest(dst, attribute.Float64Slice("fs", []float64{1.5, 2.5}))
+		service.PutOTELAttrForTest(dst, attribute.BoolSlice("bs", []bool{true, false}))
+		service.PutOTELAttrForTest(dst, attribute.ByteSlice("bytes", []byte("abc")))
+		service.PutOTELAttrForTest(dst, attribute.KeyValue{Key: "empty"})
+
+		v, ok := dst.Get("s")
+		require.True(t, ok)
+		assert.Equal(t, "hello", v.Str())
+
+		v, ok = dst.Get("b")
+		require.True(t, ok)
+		assert.True(t, v.Bool())
+
+		v, ok = dst.Get("i")
+		require.True(t, ok)
+		assert.Equal(t, int64(42), v.Int())
+
+		v, ok = dst.Get("f")
+		require.True(t, ok)
+		assert.InDelta(t, 3.5, v.Double(), 0.001)
+
+		v, ok = dst.Get("ss")
+		require.True(t, ok)
+		assert.Equal(t, 2, v.Slice().Len())
+
+		v, ok = dst.Get("is")
+		require.True(t, ok)
+		assert.Equal(t, int64(2), v.Slice().At(1).Int())
+
+		v, ok = dst.Get("fs")
+		require.True(t, ok)
+		assert.InDelta(t, 2.5, v.Slice().At(1).Double(), 0.001)
+
+		v, ok = dst.Get("bs")
+		require.True(t, ok)
+		assert.False(t, v.Slice().At(1).Bool())
+
+		v, ok = dst.Get("bytes")
+		require.True(t, ok)
+		assert.Equal(t, []byte("abc"), v.Bytes().AsRaw())
 	})
 }
 

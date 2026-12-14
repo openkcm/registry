@@ -6,7 +6,9 @@ import (
 
 	"github.com/openkcm/common-sdk/pkg/commoncfg"
 	"github.com/openkcm/orbital"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/openkcm/registry/internal/model"
 	"github.com/openkcm/registry/internal/repository"
@@ -124,4 +126,14 @@ func SetCountFuncForTest(p *ConnectionsPublisher, fn func(ctx context.Context, a
 // TickForTest executes a single scheduler tick on ConnectionsPublisher.
 func TickForTest(p *ConnectionsPublisher, ctx context.Context) {
 	p.tick(ctx)
+}
+
+// NextWakeDelayForTest exposes nextWakeDelay for deterministic scheduling tests.
+func NextWakeDelayForTest(p *ConnectionsPublisher, nowUTC time.Time) time.Duration {
+	return p.nextWakeDelay(nowUTC)
+}
+
+// PutOTELAttrForTest exposes putOTELAttr for unit testing attribute conversions.
+func PutOTELAttrForTest(dst pcommon.Map, kv attribute.KeyValue) {
+	putOTELAttr(dst, kv)
 }

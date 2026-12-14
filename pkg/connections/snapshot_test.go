@@ -308,8 +308,22 @@ func TestValidateContentAndSnapshot(t *testing.T) {
 		badDigest.Manifest.Digest = strings.Repeat("0", 64)
 		assert.Error(t, connections.ValidateSnapshot(badDigest))
 
+		badDigestFmt := snap
+		badDigestFmt.Manifest.Digest = "not-hex"
+		assert.Error(t, connections.ValidateSnapshot(badDigestFmt))
+
+		badDigestUpper := snap
+		badDigestUpper.Manifest.Digest = strings.Repeat("A", 64)
+		assert.Error(t, connections.ValidateSnapshot(badDigestUpper))
+
 		badExpected := snap
 		badExpected.Manifest.ExpectedRows = 99
 		assert.Error(t, connections.ValidateSnapshot(badExpected))
+
+		badContent := snap
+		badContent.Landscape = ""
+		_, err := connections.CanonicalDigest(badContent)
+		assert.Error(t, err)
+		assert.Error(t, connections.ValidateSnapshot(badContent))
 	})
 }

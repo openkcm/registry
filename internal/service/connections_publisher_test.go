@@ -20,12 +20,16 @@ import (
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
+	"github.com/openkcm/registry/internal/config"
 	"github.com/openkcm/registry/internal/model"
 	"github.com/openkcm/registry/internal/service"
 	"github.com/openkcm/registry/pkg/connections"
 )
 
-var errSidecarDown = errors.New("sidecar down")
+var (
+	errSidecarDown = errors.New("sidecar down")
+	errTransientDB = errors.New("transient database error")
+)
 
 type recordingSnapshotSender struct {
 	mu           sync.Mutex
@@ -579,6 +583,16 @@ func TestConnectionsPublisherRetentionPrunesAcknowledgedPreservesPending(t *test
 	recentAckAt := now.Add(-10 * 24 * time.Hour)
 	veryOldPendingAt := now.Add(-120 * 24 * time.Hour)
 
+	// Old ACKNOWLEDGED cold-start-skip (>90d): must also be pruned automatically via acknowledged_at.
+	oldColdStartAt := now.Add(-92 * 24 * time.Hour)
+	require.NoError(t, db.Create(&model.ConnectionsPublication{
+		Landscape:      landscape,
+		ReportDate:     "2026-09-04",
+		State:          model.PublicationStateAcknowledged,
+		SnapshotID:     "cold-start-skip",
+		AcknowledgedAt: &oldColdStartAt,
+	}).Error)
+
 	// Old ACKNOWLEDGED (>90d): must be pruned.
 	require.NoError(t, db.Create(&model.ConnectionsPublication{
 		Landscape:      landscape,
@@ -649,6 +663,17 @@ func TestConnectionsPublisherRunGracefulCancel(t *testing.T) {
 	landscape := "pub-run-" + uuid.New().String()
 	cleanupLandscapePublications(t, db, landscape)
 
+	// Seed prior history so Run treats this as a Day 2+ restart rather than a cold start.
+	yesterdayAck := time.Date(2026, 12, 8, 1, 5, 0, 0, time.UTC)
+	require.NoError(t, db.Create(&model.ConnectionsPublication{
+		Landscape:      landscape,
+		ReportDate:     "2026-12-08",
+		State:          model.PublicationStateAcknowledged,
+		SnapshotID:     uuid.New().String(),
+		ObservedAt:     &yesterdayAck,
+		AcknowledgedAt: &yesterdayAck,
+	}).Error)
+
 	now := time.Date(2026, 12, 9, 1, 5, 0, 0, time.UTC)
 	sender := &recordingSnapshotSender{}
 	pub, err := service.NewConnectionsPublisher(newTestPublisherConfig(landscape), db, sender, nil, func() time.Time { return now })
@@ -666,11 +691,355 @@ func TestConnectionsPublisherRunGracefulCancel(t *testing.T) {
 	}()
 
 	require.Eventually(t, func() bool {
-		return len(sender.snapshots()) == 1
+		var row model.ConnectionsPublication
+		err := db.Where("landscape = ? AND report_date = ?", landscape, "2026-12-09").First(&row).Error
+		return err == nil && row.State == model.PublicationStateAcknowledged
 	}, 2*time.Second, 10*time.Millisecond)
 
 	cancel()
 	require.NoError(t, <-done)
+	assert.Len(t, sender.snapshots(), 1)
+}
+
+func TestConnectionsPublisherColdStartAfterDailyTime(t *testing.T) {
+	db := newTestGormDB(t)
+	landscape := "pub-cold-after-" + uuid.New().String()
+	cleanupLandscapePublications(t, db, landscape)
+
+	var clock atomic.Pointer[time.Time]
+	day1 := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
+	clock.Store(&day1)
+
+	var countCalls atomic.Int32
+	sender := &recordingSnapshotSender{}
+	cfg := newTestPublisherConfig(landscape)
+	cfg.RetryInterval = 20 * time.Millisecond
+
+	pub, err := service.NewConnectionsPublisher(cfg, db, sender, nil, func() time.Time { return *clock.Load() })
+	require.NoError(t, err)
+	service.SetCountFuncForTest(pub, func(_ context.Context, _ time.Time) ([]service.TenantConnectionCount, error) {
+		countCalls.Add(1)
+		return []service.TenantConnectionCount{
+			{TenantID: "kms-11111111-1111-4111-8111-111111111111", TenantRegion: "EU", Connections: 3},
+		}, nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- pub.Run(ctx)
+	}()
+
+	// Verify the cold-start-skip audit marker is persisted with ACKNOWLEDGED state.
+	require.Eventually(t, func() bool {
+		var row model.ConnectionsPublication
+		err := db.Where("landscape = ? AND report_date = ?", landscape, "2026-12-09").First(&row).Error
+		return err == nil && row.State == model.PublicationStateAcknowledged && row.SnapshotID == "cold-start-skip" && row.AcknowledgedAt != nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Allow another tick on day 1 and confirm count/sender are never invoked and ResumePending ignores the skip row.
+	time.Sleep(60 * time.Millisecond)
+	require.NoError(t, pub.ResumePending(t.Context()))
+	assert.Equal(t, int32(0), countCalls.Load())
+	assert.Empty(t, sender.snapshots())
+
+	// Advance clock to tomorrow's DailyTime: publication runs normally.
+	day2 := time.Date(2026, 12, 10, 1, 5, 0, 0, time.UTC)
+	clock.Store(&day2)
+
+	require.Eventually(t, func() bool {
+		var row model.ConnectionsPublication
+		err := db.Where("landscape = ? AND report_date = ?", landscape, "2026-12-10").First(&row).Error
+		return err == nil && row.State == model.PublicationStateAcknowledged
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cancel()
+	require.NoError(t, <-done)
+
+	assert.Equal(t, int32(1), countCalls.Load())
+	require.Len(t, sender.snapshots(), 1)
+	assert.Equal(t, "2026-12-10", sender.snapshots()[0].ReportDate)
+}
+
+func TestConnectionsPublisherColdStartBeforeDailyTime(t *testing.T) {
+	db := newTestGormDB(t)
+	landscape := "pub-cold-before-" + uuid.New().String()
+	cleanupLandscapePublications(t, db, landscape)
+
+	var clock atomic.Pointer[time.Time]
+	before := time.Date(2026, 12, 9, 0, 30, 0, 0, time.UTC)
+	clock.Store(&before)
+
+	var countCalls atomic.Int32
+	sender := &recordingSnapshotSender{}
+	cfg := newTestPublisherConfig(landscape)
+	cfg.RetryInterval = 20 * time.Millisecond
+
+	pub, err := service.NewConnectionsPublisher(cfg, db, sender, nil, func() time.Time { return *clock.Load() })
+	require.NoError(t, err)
+	service.SetCountFuncForTest(pub, func(_ context.Context, _ time.Time) ([]service.TenantConnectionCount, error) {
+		countCalls.Add(1)
+		return []service.TenantConnectionCount{
+			{TenantID: "kms-11111111-1111-4111-8111-111111111111", TenantRegion: "EU", Connections: 2},
+		}, nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- pub.Run(ctx)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+
+	// No cold-start-skip row inserted before DailyTime.
+	var rowCount int64
+	require.NoError(t, db.Model(&model.ConnectionsPublication{}).Where("landscape = ?", landscape).Count(&rowCount).Error)
+	assert.Equal(t, int64(0), rowCount)
+	assert.Equal(t, int32(0), countCalls.Load())
+
+	// Once clock reaches DailyTime, today's snapshot publishes normally.
+	atDaily := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
+	clock.Store(&atDaily)
+
+	require.Eventually(t, func() bool {
+		var row model.ConnectionsPublication
+		err := db.Where("landscape = ? AND report_date = ?", landscape, "2026-12-09").First(&row).Error
+		return err == nil && row.State == model.PublicationStateAcknowledged
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cancel()
+	require.NoError(t, <-done)
+
+	assert.Equal(t, int32(1), countCalls.Load())
+	require.Len(t, sender.snapshots(), 1)
+	assert.Equal(t, "2026-12-09", sender.snapshots()[0].ReportDate)
+}
+
+func TestConnectionsPublisherRestartAfterDailyTimeWithPriorHistory(t *testing.T) {
+	db := newTestGormDB(t)
+	landscape := "pub-restart-day2-" + uuid.New().String()
+	cleanupLandscapePublications(t, db, landscape)
+
+	yesterdayAck := time.Date(2026, 12, 8, 1, 2, 0, 0, time.UTC)
+	require.NoError(t, db.Create(&model.ConnectionsPublication{
+		Landscape:      landscape,
+		ReportDate:     "2026-12-08",
+		State:          model.PublicationStateAcknowledged,
+		SnapshotID:     uuid.New().String(),
+		ObservedAt:     &yesterdayAck,
+		AcknowledgedAt: &yesterdayAck,
+	}).Error)
+
+	now := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
+	var countCalls atomic.Int32
+	sender := &recordingSnapshotSender{}
+	pub, err := service.NewConnectionsPublisher(newTestPublisherConfig(landscape), db, sender, nil, func() time.Time { return now })
+	require.NoError(t, err)
+	service.SetCountFuncForTest(pub, func(_ context.Context, _ time.Time) ([]service.TenantConnectionCount, error) {
+		countCalls.Add(1)
+		return []service.TenantConnectionCount{
+			{TenantID: "kms-11111111-1111-4111-8111-111111111111", TenantRegion: "EU", Connections: 5},
+		}, nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- pub.Run(ctx)
+	}()
+
+	require.Eventually(t, func() bool {
+		var row model.ConnectionsPublication
+		err := db.Where("landscape = ? AND report_date = ?", landscape, "2026-12-09").First(&row).Error
+		return err == nil && row.State == model.PublicationStateAcknowledged
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cancel()
+	require.NoError(t, <-done)
+
+	assert.Equal(t, int32(1), countCalls.Load())
+	require.Len(t, sender.snapshots(), 1)
+	assert.Equal(t, "2026-12-09", sender.snapshots()[0].ReportDate)
+
+	var row model.ConnectionsPublication
+	require.NoError(t, db.Where("landscape = ? AND report_date = ?", landscape, "2026-12-09").First(&row).Error)
+	assert.NotEqual(t, "cold-start-skip", row.SnapshotID)
+	assert.Equal(t, model.PublicationStateAcknowledged, row.State)
+}
+
+func TestConnectionsPublisherColdStartLandscapeIsolation(t *testing.T) {
+	db := newTestGormDB(t)
+	otherLandscape := "pub-other-" + uuid.New().String()
+	targetLandscape := "pub-target-" + uuid.New().String()
+	cleanupLandscapePublications(t, db, otherLandscape)
+	cleanupLandscapePublications(t, db, targetLandscape)
+
+	yesterdayAck := time.Date(2026, 12, 8, 1, 2, 0, 0, time.UTC)
+	require.NoError(t, db.Create(&model.ConnectionsPublication{
+		Landscape:      otherLandscape,
+		ReportDate:     "2026-12-08",
+		State:          model.PublicationStateAcknowledged,
+		SnapshotID:     uuid.New().String(),
+		ObservedAt:     &yesterdayAck,
+		AcknowledgedAt: &yesterdayAck,
+	}).Error)
+
+	now := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
+	var countCalls atomic.Int32
+	sender := &recordingSnapshotSender{}
+	cfg := newTestPublisherConfig(targetLandscape)
+	cfg.RetryInterval = 20 * time.Millisecond
+
+	pub, err := service.NewConnectionsPublisher(cfg, db, sender, nil, func() time.Time { return now })
+	require.NoError(t, err)
+	service.SetCountFuncForTest(pub, func(_ context.Context, _ time.Time) ([]service.TenantConnectionCount, error) {
+		countCalls.Add(1)
+		return nil, nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- pub.Run(ctx)
+	}()
+
+	require.Eventually(t, func() bool {
+		var row model.ConnectionsPublication
+		err := db.Where("landscape = ? AND report_date = ?", targetLandscape, "2026-12-09").First(&row).Error
+		return err == nil && row.SnapshotID == "cold-start-skip" && row.State == model.PublicationStateAcknowledged
+	}, 2*time.Second, 10*time.Millisecond)
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	require.NoError(t, <-done)
+
+	assert.Equal(t, int32(0), countCalls.Load())
+	assert.Empty(t, sender.snapshots())
+}
+
+func TestConnectionsPublisherConcurrentColdStart(t *testing.T) {
+	db := newTestGormDB(t)
+	landscape := "pub-cold-conc-" + uuid.New().String()
+	cleanupLandscapePublications(t, db, landscape)
+
+	now := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
+	var countCalls atomic.Int32
+	sender := &recordingSnapshotSender{}
+	cfg := newTestPublisherConfig(landscape)
+	cfg.RetryInterval = 20 * time.Millisecond
+
+	makePub := func() *service.ConnectionsPublisher {
+		pub, err := service.NewConnectionsPublisher(cfg, db, sender, nil, func() time.Time { return now })
+		require.NoError(t, err)
+		service.SetCountFuncForTest(pub, func(_ context.Context, _ time.Time) ([]service.TenantConnectionCount, error) {
+			countCalls.Add(1)
+			return nil, nil
+		})
+		return pub
+	}
+
+	pub1 := makePub()
+	pub2 := makePub()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var err1, err2 error
+	go func() {
+		defer wg.Done()
+		<-start
+		err1 = pub1.Run(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		err2 = pub2.Run(ctx)
+	}()
+	close(start)
+
+	require.Eventually(t, func() bool {
+		var row model.ConnectionsPublication
+		err := db.Where("landscape = ? AND report_date = ?", landscape, "2026-12-09").First(&row).Error
+		return err == nil && row.SnapshotID == "cold-start-skip" && row.State == model.PublicationStateAcknowledged
+	}, 2*time.Second, 10*time.Millisecond)
+
+	time.Sleep(60 * time.Millisecond)
+	cancel()
+	wg.Wait()
+
+	require.NoError(t, err1)
+	require.NoError(t, err2)
+	assert.Equal(t, int32(0), countCalls.Load())
+	assert.Empty(t, sender.snapshots())
+
+	var rows []model.ConnectionsPublication
+	require.NoError(t, db.Where("landscape = ?", landscape).Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "cold-start-skip", rows[0].SnapshotID)
+}
+
+func TestConnectionsPublisherColdStartTransientDBError(t *testing.T) {
+	db := newTestGormDB(t)
+	errDB := newTestGormDB(t)
+	landscape := "pub-cold-err-" + uuid.New().String()
+	cleanupLandscapePublications(t, db, landscape)
+
+	var injectedQueryFailures atomic.Int32
+	injectedQueryFailures.Store(2)
+	var queryAttempts atomic.Int32
+	require.NoError(t, errDB.Callback().Row().Before("gorm:row").Register("test:inject_cold_start_query_err", func(tx *gorm.DB) {
+		queryAttempts.Add(1)
+		if injectedQueryFailures.Add(-1) >= 0 {
+			_ = tx.AddError(errTransientDB)
+		}
+	}))
+
+	var injectedExecFailures atomic.Int32
+	injectedExecFailures.Store(1)
+	var execAttempts atomic.Int32
+	require.NoError(t, errDB.Callback().Raw().Before("gorm:raw").Register("test:inject_cold_start_exec_err", func(tx *gorm.DB) {
+		execAttempts.Add(1)
+		if injectedExecFailures.Add(-1) >= 0 {
+			_ = tx.AddError(errTransientDB)
+		}
+	}))
+
+	now := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
+	var countCalls atomic.Int32
+	sender := &recordingSnapshotSender{}
+	cfg := newTestPublisherConfig(landscape)
+	cfg.RetryInterval = 20 * time.Millisecond
+
+	pub, err := service.NewConnectionsPublisher(cfg, errDB, sender, nil, func() time.Time { return now })
+	require.NoError(t, err)
+	service.SetCountFuncForTest(pub, func(_ context.Context, _ time.Time) ([]service.TenantConnectionCount, error) {
+		countCalls.Add(1)
+		return nil, nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- pub.Run(ctx)
+	}()
+
+	// Wait until the first 2 failing ticks have passed and the 3rd succeeds with cold-start-skip.
+	require.Eventually(t, func() bool {
+		var row model.ConnectionsPublication
+		err := db.Where("landscape = ? AND report_date = ?", landscape, "2026-12-09").First(&row).Error
+		return err == nil && row.SnapshotID == "cold-start-skip" && row.State == model.PublicationStateAcknowledged
+	}, 2*time.Second, 10*time.Millisecond)
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	require.NoError(t, <-done)
+
+	assert.GreaterOrEqual(t, queryAttempts.Load(), int32(3), "cold-start SELECT EXISTS should retry after transient DB errors")
+	assert.GreaterOrEqual(t, execAttempts.Load(), int32(2), "cold-start INSERT should retry after transient DB error")
+	assert.Equal(t, int32(0), countCalls.Load(), "must fail closed and never publish today while cold-start check errors")
+	assert.Empty(t, sender.snapshots())
 }
 
 func TestConnectionsPublisherConcurrentPendingResumeSingleDelivery(t *testing.T) {
@@ -854,4 +1223,219 @@ func TestConnectionsPublisherFailedDeliveryReleasesLeaseImmediately(t *testing.T
 	// Pod B retries at the exact same timestamp without waiting for DeliveryTimeout.
 	require.NoError(t, pubB.ResumePending(t.Context()))
 	require.Len(t, healthySender.snapshots(), 1)
+}
+
+func TestConnectionsPublisherConfigAndEdgeCases(t *testing.T) {
+	db := newTestGormDB(t)
+	sender := &recordingSnapshotSender{}
+
+	t.Run("NewConnectionsPublisherConfig copies fields and applies defaults", func(t *testing.T) {
+		cfg := service.NewConnectionsPublisherConfig(config.ConnectionsMetering{
+			Enabled:          true,
+			Landscape:        "dev",
+			DailyTime:        "02:30",
+			ReportingRegions: []string{"US", "EU"},
+			Policy: config.ConnectionsPolicyCfg{
+				Statuses:   []string{"STATUS_ACTIVE"},
+				Roles:      []string{"ROLE_LIVE"},
+				OwnerTypes: []string{"ownerType1"},
+			},
+		})
+		assert.Equal(t, "dev", cfg.Landscape)
+		assert.Equal(t, config.DefaultConnectionsQueryTimeout, cfg.QueryTimeout)
+		assert.Equal(t, config.DefaultConnectionsMaxDatapointsPerReq, cfg.MaxDatapointsPerRequest)
+		assert.Equal(t, config.DefaultConnectionsTerminatedGraceWindow, cfg.Policy.TerminatedGraceWindow)
+
+		// Zero timing fields in ConnectionsPublisherConfig are normalized by NewConnectionsPublisher.
+		minimalCfg := service.ConnectionsPublisherConfig{
+			Landscape:        "dev-norm-" + uuid.New().String(),
+			DailyTime:        "02:30",
+			ReportingRegions: []string{"US", "EU"},
+			Policy:           cfg.Policy,
+		}
+		pub, err := service.NewConnectionsPublisher(minimalCfg, db, sender, nil, nil)
+		require.NoError(t, err)
+		assert.NotNil(t, pub)
+	})
+
+	t.Run("NewConnectionsPublisher rejects invalid arguments and configs", func(t *testing.T) {
+		validCfg := newTestPublisherConfig("valid-landscape")
+
+		_, err := service.NewConnectionsPublisher(validCfg, nil, sender, nil, nil)
+		assert.ErrorIs(t, err, service.ErrNilDB)
+
+		_, err = service.NewConnectionsPublisher(validCfg, db, nil, nil, nil)
+		assert.ErrorIs(t, err, service.ErrNilSnapshotSender)
+
+		invalidCases := []struct {
+			name  string
+			patch func(c *service.ConnectionsPublisherConfig)
+		}{
+			{name: "empty landscape", patch: func(c *service.ConnectionsPublisherConfig) { c.Landscape = "" }},
+			{name: "colon in landscape", patch: func(c *service.ConnectionsPublisherConfig) { c.Landscape = "a:b" }},
+			{name: "short dailyTime", patch: func(c *service.ConnectionsPublisherConfig) { c.DailyTime = "1:00" }},
+			{name: "invalid dailyTime", patch: func(c *service.ConnectionsPublisherConfig) { c.DailyTime = "25:99" }},
+			{name: "empty reportingRegions", patch: func(c *service.ConnectionsPublisherConfig) { c.ReportingRegions = nil }},
+			{name: "blank reportingRegion", patch: func(c *service.ConnectionsPublisherConfig) { c.ReportingRegions = []string{" "} }},
+			{name: "duplicate reportingRegion", patch: func(c *service.ConnectionsPublisherConfig) { c.ReportingRegions = []string{"EU", "EU"} }},
+			{name: "invalid policy", patch: func(c *service.ConnectionsPublisherConfig) { c.Policy.Statuses = nil }},
+			{name: "negative duration", patch: func(c *service.ConnectionsPublisherConfig) { c.QueryTimeout = -time.Second }},
+			{name: "negative maxDatapoints", patch: func(c *service.ConnectionsPublisherConfig) { c.MaxDatapointsPerRequest = -1 }},
+		}
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := validCfg
+				tc.patch(&cfg)
+				_, err := service.NewConnectionsPublisher(cfg, db, sender, nil, nil)
+				assert.ErrorIs(t, err, service.ErrInvalidPublisherConfig)
+			})
+		}
+	})
+
+	t.Run("PublishDate handles invalid date, future date, past PENDING/ACKNOWLEDGED/BUILDING, and date drift", func(t *testing.T) {
+		landscape := "pub-edges-" + uuid.New().String()
+		cleanupLandscapePublications(t, db, landscape)
+
+		var clock atomic.Pointer[time.Time]
+		now := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+		clock.Store(&now)
+
+		localSender := &recordingSnapshotSender{}
+		pub, err := service.NewConnectionsPublisher(newTestPublisherConfig(landscape), db, localSender, nil, func() time.Time { return *clock.Load() })
+		require.NoError(t, err)
+
+		// Invalid report date format.
+		assert.ErrorIs(t, pub.PublishDate(t.Context(), "not-a-date"), connections.ErrInvalidReportDate)
+
+		// Future report date.
+		assert.ErrorIs(t, pub.PublishDate(t.Context(), "2026-12-10"), service.ErrFutureReportDate)
+
+		// Past ACKNOWLEDGED row is a clean no-op.
+		ackAt := time.Date(2026, 12, 6, 1, 5, 0, 0, time.UTC)
+		require.NoError(t, db.Create(&model.ConnectionsPublication{
+			Landscape:      landscape,
+			ReportDate:     "2026-12-06",
+			State:          model.PublicationStateAcknowledged,
+			SnapshotID:     uuid.New().String(),
+			ObservedAt:     &ackAt,
+			AcknowledgedAt: &ackAt,
+		}).Error)
+		require.NoError(t, pub.PublishDate(t.Context(), "2026-12-06"))
+		assert.Empty(t, localSender.snapshots())
+
+		// Past BUILDING row cannot be reconstructed from today's DB state (treated as missed).
+		require.NoError(t, db.Create(&model.ConnectionsPublication{
+			Landscape:  landscape,
+			ReportDate: "2026-12-07",
+			State:      model.PublicationStateBuilding,
+		}).Error)
+		require.NoError(t, pub.PublishDate(t.Context(), "2026-12-07"))
+		assert.Empty(t, localSender.snapshots())
+
+		// Past PENDING row is delivered as-is without re-querying.
+		pastObs := time.Date(2026, 12, 8, 1, 0, 0, 0, time.UTC)
+		pastSnap, err := service.BuildConnectionsSnapshot(
+			connections.SnapshotHeader{
+				SchemaVersion: connections.SchemaVersion,
+				Landscape:     landscape,
+				ReportDate:    "2026-12-08",
+				SnapshotID:    uuid.New().String(),
+				ObservedAt:    pastObs,
+			},
+			nil,
+			[]string{"EU", "US"},
+		)
+		require.NoError(t, err)
+		pastJSON, err := json.Marshal(pastSnap)
+		require.NoError(t, err)
+		require.NoError(t, db.Create(&model.ConnectionsPublication{
+			Landscape:    landscape,
+			ReportDate:   "2026-12-08",
+			State:        model.PublicationStatePending,
+			SnapshotID:   pastSnap.SnapshotID,
+			ObservedAt:   &pastObs,
+			SnapshotJSON: pastJSON,
+		}).Error)
+		require.NoError(t, pub.PublishDate(t.Context(), "2026-12-08"))
+		require.Len(t, localSender.snapshots(), 1)
+		assert.Equal(t, "2026-12-08", localSender.snapshots()[0].ReportDate)
+	})
+
+	t.Run("buildFreezeAndDeliver handles count error, invalid build region, and UTC midnight drift", func(t *testing.T) {
+		landscape := "pub-build-err-" + uuid.New().String()
+		cleanupLandscapePublications(t, db, landscape)
+
+		now := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+		localSender := &recordingSnapshotSender{}
+		cfg := newTestPublisherConfig(landscape)
+		cfg.BuildClaimTTL = time.Nanosecond // allow immediate re-claim across sub-checks
+
+		pub, err := service.NewConnectionsPublisher(cfg, db, localSender, nil, func() time.Time { return now })
+		require.NoError(t, err)
+
+		// Count query error leaves BUILDING and returns error.
+		service.SetCountFuncForTest(pub, func(_ context.Context, _ time.Time) ([]service.TenantConnectionCount, error) {
+			return nil, errTransientDB
+		})
+		assert.ErrorIs(t, pub.PublishDate(t.Context(), "2026-12-09"), errTransientDB)
+
+		// BuildConnectionsSnapshot error (undeclared region) returns error.
+		service.SetCountFuncForTest(pub, func(_ context.Context, _ time.Time) ([]service.TenantConnectionCount, error) {
+			return []service.TenantConnectionCount{
+				{TenantID: "kms-1", TenantRegion: "UNDECLARED", Connections: 1},
+			}, nil
+		})
+		assert.Error(t, pub.PublishDate(t.Context(), "2026-12-09"))
+
+		// UTC midnight drift between claim and count returns ErrSnapshotDateDrift.
+		callNum := 0
+		driftPub, err := service.NewConnectionsPublisher(cfg, db, localSender, nil, func() time.Time {
+			callNum++
+			if callNum == 1 {
+				return time.Date(2026, 12, 9, 23, 59, 59, 0, time.UTC)
+			}
+			return time.Date(2026, 12, 10, 0, 0, 1, 0, time.UTC)
+		})
+		require.NoError(t, err)
+		assert.ErrorIs(t, driftPub.PublishDate(t.Context(), "2026-12-09"), service.ErrSnapshotDateDrift)
+	})
+
+	t.Run("ResumePending rejects corrupt pending JSON and releases lease", func(t *testing.T) {
+		landscape := "pub-corrupt-" + uuid.New().String()
+		cleanupLandscapePublications(t, db, landscape)
+
+		now := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+		require.NoError(t, db.Create(&model.ConnectionsPublication{
+			Landscape:    landscape,
+			ReportDate:   "2026-12-09",
+			State:        model.PublicationStatePending,
+			SnapshotID:   uuid.New().String(),
+			ObservedAt:   &now,
+			SnapshotJSON: []byte(`{"unexpected_field":true}`),
+		}).Error)
+
+		pub, err := service.NewConnectionsPublisher(newTestPublisherConfig(landscape), db, &recordingSnapshotSender{}, nil, func() time.Time { return now })
+		require.NoError(t, err)
+		assert.ErrorIs(t, pub.ResumePending(t.Context()), service.ErrInvalidPendingSnapshot)
+
+		// Also test PublishDate hitting existing PENDING row directly when !claimed.
+		assert.ErrorIs(t, pub.PublishDate(t.Context(), "2026-12-09"), service.ErrInvalidPendingSnapshot)
+	})
+
+	t.Run("nextWakeDelay wakes at DailyTime when sooner than RetryInterval", func(t *testing.T) {
+		cfg := newTestPublisherConfig("pub-wake-" + uuid.New().String())
+		cfg.DailyTime = "01:00"
+		cfg.RetryInterval = 10 * time.Minute
+
+		pub, err := service.NewConnectionsPublisher(cfg, db, sender, nil, nil)
+		require.NoError(t, err)
+
+		// 3 minutes before DailyTime -> returns 3m (< 10m RetryInterval).
+		before := time.Date(2026, 12, 9, 0, 57, 0, 0, time.UTC)
+		assert.Equal(t, 3*time.Minute, service.NextWakeDelayForTest(pub, before))
+
+		// Well after DailyTime -> returns RetryInterval (10m).
+		after := time.Date(2026, 12, 9, 5, 0, 0, 0, time.UTC)
+		assert.Equal(t, 10*time.Minute, service.NextWakeDelayForTest(pub, after))
+	})
 }
