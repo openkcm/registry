@@ -5,9 +5,10 @@ import (
 	"log"
 	"log/slog"
 	"net"
-	"os"
 	"os/signal"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/openkcm/common-sdk/pkg/commoncfg"
 	"github.com/openkcm/common-sdk/pkg/commongrpc"
@@ -44,7 +45,8 @@ var BuildInfo = "{}"
 const meterName = "github.com/openkcm/registry/internal/interceptor"
 
 func main() {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	cfg := loadConfig()
 	err := cfg.Validate()
@@ -90,7 +92,42 @@ func main() {
 	err = orbital.Start(ctx)
 	handleErr("starting orbital", err)
 
+	var workerWG sync.WaitGroup
+	var snapshotSender service.SnapshotSender
+	if cfg.ConnectionsMetering.Enabled {
+		snapshotSender, err = service.NewOTLPSnapshotSender(cfg.Application, cfg.Telemetry.Metrics)
+		handleErr("initializing connections snapshot OTLP sender", err)
+
+		pubMeter := otel.Meter(
+			"github.com/openkcm/registry/internal/service",
+			metric.WithInstrumentationVersion(otel.Version()),
+			metric.WithInstrumentationAttributes(otlp.CreateAttributesFrom(cfg.Application)...),
+		)
+		publisher, pubErr := service.NewConnectionsPublisher(
+			service.NewConnectionsPublisherConfig(cfg.ConnectionsMetering),
+			db,
+			snapshotSender,
+			pubMeter,
+			time.Now,
+		)
+		handleErr("initializing connections snapshot publisher", pubErr)
+
+		workerWG.Go(func() {
+			if runErr := publisher.Run(ctx); runErr != nil {
+				slogctx.Error(ctx, "connections snapshot publisher exited with error", "error", runErr)
+			}
+		})
+	}
+
 	startGRPCServer(ctx, cfg, grpcServer)
+
+	stop()
+	workerWG.Wait()
+	if snapshotSender != nil {
+		if closeErr := snapshotSender.Close(); closeErr != nil {
+			slogctx.Warn(ctx, "error closing connections snapshot sender", "error", closeErr)
+		}
+	}
 }
 
 func startGRPCServer(ctx context.Context, cfg *config.Config, grpcServer *grpc.Server) {
@@ -101,11 +138,9 @@ func startGRPCServer(ctx context.Context, cfg *config.Config, grpcServer *grpc.S
 	handleErr("starting server", err)
 	slogctx.Info(ctx, "gRPC server is listening", "address", cfg.GRPCServer.Address)
 
-	// Handle server shutdown gracefully when the process is terminated.
+	// Handle server shutdown gracefully when the root signal context is canceled.
 	go func() {
-		sigChan := make(chan os.Signal, 1)
-		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-		<-sigChan
+		<-ctx.Done()
 		grpcServer.GracefulStop()
 		slogctx.Info(ctx, "gRPC server is stopped")
 	}()

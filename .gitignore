@@ -32,3 +32,6 @@ junit.xml
 *.key
 *.srl
 .env
+
+pid.txt
+coverage.xml

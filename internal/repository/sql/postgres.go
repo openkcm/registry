@@ -71,5 +71,12 @@ func GetDataSourceName(conf config.DB) (string, error) {
 
 // Migrate runs DB migrations.
 func Migrate(db *gorm.DB) error {
-	return db.AutoMigrate(&model.System{}, &model.RegionalSystem{}, &model.Tenant{}, &model.Auth{}, &model.TenantConfig{})
+	return db.AutoMigrate(
+		&model.System{},
+		&model.RegionalSystem{},
+		&model.Tenant{},
+		&model.Auth{},
+		&model.TenantConfig{},
+		&model.ConnectionsPublication{},
+	)
 }
