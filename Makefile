@@ -47,7 +47,7 @@ test: install-gotestsum generate-certs
 	if [ "$$ready" -ne 1 ]; then echo "Registry service failed to start within 45 seconds"; exit 1; fi; \
 	echo "==> Running unit tests"; \
 	env TEST_ENV=make gotestsum --junitfile=junit-unit.xml --format=testname -- \
-	    -cover ./internal/... -args -test.gocoverdir="$(CURDIR)/cover/unit"; \
+	    -cover ./internal/... ./pkg/... -args -test.gocoverdir="$(CURDIR)/cover/unit"; \
 	echo "==> Running integration tests"; \
 	gotestsum --junitfile=junit-integration.xml --format=testname -- \
 	    -v -count=1 -parallel=5 -race -shuffle=on -tags=integration ./integration/...; \

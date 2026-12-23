@@ -69,7 +69,7 @@ func startDB() (*gorm.DB, error) {
 		return nil, err
 	}
 
-	err = db.AutoMigrate(&model.Tenant{}, &model.System{}, &model.RegionalSystem{}, model.Auth{}, &model.TenantConfig{})
+	err = db.AutoMigrate(&model.Tenant{}, &model.System{}, &model.RegionalSystem{}, &model.Auth{}, &model.TenantConfig{}, &model.ConnectionsPublication{})
 	if err != nil {
 		return nil, err
 	}

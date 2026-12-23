@@ -70,6 +70,32 @@ orbital:
             certFile: ./local/rabbitmq/certs/client.crt
             keyFile: ./local/rabbitmq/certs/client.key
             caFile: ./local/rabbitmq/certs/ca.crt
+    - region: EU
+      connection:
+        type: amqp
+        amqp:
+          url: "amqps://localhost:5671"
+          source: "/queues/cmk.global.tenants"
+          target: "/queues/cmk.emea.tenants"
+        auth:
+          type: mtls
+          mtls:
+            certFile: ./local/rabbitmq/certs/client.crt
+            keyFile: ./local/rabbitmq/certs/client.key
+            caFile: ./local/rabbitmq/certs/ca.crt
+    - region: US
+      connection:
+        type: amqp
+        amqp:
+          url: "amqps://localhost:5671"
+          source: "/queues/cmk.global.tenants"
+          target: "/queues/cmk.emea.tenants"
+        auth:
+          type: mtls
+          mtls:
+            certFile: ./local/rabbitmq/certs/client.crt
+            keyFile: ./local/rabbitmq/certs/client.key
+            caFile: ./local/rabbitmq/certs/ca.crt
   workers:
     - name: confirm-job
       noOfWorkers: 1
@@ -90,7 +116,7 @@ orbital:
 
 status:
   enabled: true
-  address: :8888
+  address: :8889
   profiling: true
 
 logger:
@@ -100,28 +126,14 @@ logger:
 
 telemetry:
   traces:
-    enabled: true
-    protocol: grpc
-    host:
-      source: embedded
-      value: localhost:4317
-    secretRef:
-      type: insecure
-
+    enabled: false
+  logs:
+    enabled: false
   metrics:
     enabled: true
     protocol: grpc
     prometheus:
       enabled: true
-    host:
-      source: embedded
-      value: localhost:4317
-    secretRef:
-      type: insecure
-
-  logs:
-    enabled: true
-    protocol: grpc
     host:
       source: embedded
       value: localhost:4317
@@ -156,7 +168,7 @@ validations:
     constraints:
     - type: list
       spec:
-        allowlist: ["region","region-2","test-region","region-tenant"]
+        allowlist: ["region","region-2","test-region","region-tenant", "EU", "US"]
   - id: Tenant.UserGroups
     constraints:
     - type: regex
@@ -172,3 +184,29 @@ validations:
     - type: list
       spec:
         allowlist: ["region-system", "region-application"]
+
+connectionsMetering:
+  enabled: true
+  landscape: "local"
+  dailyTime: "00:00"
+  reportingRegions: ["EU", "US"]
+  policy:
+    statuses:
+      - "STATUS_PROVISIONING"
+      - "STATUS_ACTIVE"
+      - "STATUS_BLOCKING"
+      - "STATUS_BLOCKING_ERROR"
+      - "STATUS_BLOCKED"
+      - "STATUS_UNBLOCKING"
+      - "STATUS_UNBLOCKING_ERROR"
+      - "STATUS_TERMINATING"
+      - "STATUS_TERMINATION_ERROR"
+    roles: ["ROLE_LIVE"]
+    ownerTypes: ["ownerType1", "ownerType2"]
+    terminatedGraceWindow: 168h
+  queryTimeout: 30s
+  deliveryTimeout: 30s
+  retryInterval: 10s
+  buildClaimTTL: 5m
+  maxDatapointsPerRequest: 500
+  acknowledgedRetention: 2160h

@@ -1,0 +1,16 @@
+{
+  "schema_version": "1",
+  "landscape": "test",
+  "report_date": "2026-12-09",
+  "snapshot_id": "7c1c1e16-6629-4a62-8477-3ec32833c50c",
+  "observed_at": "2026-12-09T01:00:00Z",
+  "rows": [],
+  "manifest": {
+    "reporting_regions": [
+      "EU",
+      "US"
+    ],
+    "expected_rows": 0,
+    "digest": "4fca6e752813c23248f9c2f5845190480a1f09e7d9ecfa45b64c55e0a6bff271"
+  }
+}

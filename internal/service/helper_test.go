@@ -11,12 +11,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
 	stdsql "database/sql"
 	orbsql "github.com/openkcm/orbital/store/sql"
+	gormpostgres "gorm.io/driver/postgres"
 
+	"github.com/openkcm/registry/internal/model"
 	"github.com/openkcm/registry/internal/service"
 )
 
@@ -104,4 +108,35 @@ func assertJobPrepared(t *testing.T, db *stdsql.DB, externalID, jobType string) 
 	).Scan(&count)
 	require.NoError(t, err)
 	assert.Equal(t, 1, count, "expected exactly one job for externalID=%s type=%s", externalID, jobType)
+}
+
+// newTestGormDB opens a GORM handle against the shared TestMain PostgreSQL container,
+// runs schema migrations, and cleans up connections_publications after the test.
+func newTestGormDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	if testDBPort == "" {
+		t.Skip("PostgreSQL container not available (Docker required)")
+	}
+
+	dsn := fmt.Sprintf("host=localhost port=%s user=%s password=%s dbname=%s sslmode=%s",
+		testDBPort, testDBUser, testDBPassword, testDBName, testDBSSLMode)
+	db, err := gorm.Open(gormpostgres.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, db.AutoMigrate(
+		&model.System{},
+		&model.RegionalSystem{},
+		&model.Tenant{},
+		&model.ConnectionsPublication{},
+	))
+
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = sqlDB.Close()
+	})
+
+	return db
 }

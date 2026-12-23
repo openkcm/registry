@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"time"
 
 	"github.com/openkcm/common-sdk/pkg/commoncfg"
 	"github.com/openkcm/orbital"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/openkcm/registry/internal/model"
 	"github.com/openkcm/registry/internal/repository"
@@ -113,4 +116,24 @@ func (NoopRepo) PatchAll(_ context.Context, _ repository.Resource, _ any, _ repo
 }
 func (NoopRepo) Transaction(_ context.Context, fn repository.TransactionFunc) error {
 	return fn(context.Background(), NoopRepo{})
+}
+
+// SetCountFuncForTest overrides the database counting function on ConnectionsPublisher for deterministic tests.
+func SetCountFuncForTest(p *ConnectionsPublisher, fn func(ctx context.Context, asOf time.Time) ([]TenantConnectionCount, error)) {
+	p.count = fn
+}
+
+// TickForTest executes a single scheduler tick on ConnectionsPublisher.
+func TickForTest(p *ConnectionsPublisher, ctx context.Context) {
+	p.tick(ctx)
+}
+
+// NextWakeDelayForTest exposes nextWakeDelay for deterministic scheduling tests.
+func NextWakeDelayForTest(p *ConnectionsPublisher, nowUTC time.Time) time.Duration {
+	return p.nextWakeDelay(nowUTC)
+}
+
+// PutOTELAttrForTest exposes putOTELAttr for unit testing attribute conversions.
+func PutOTELAttrForTest(dst pcommon.Map, kv attribute.KeyValue) {
+	putOTELAttr(dst, kv)
 }
